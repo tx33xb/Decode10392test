@@ -11,9 +11,17 @@ import com.qualcomm.robotcore.util.Range;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.UnnormalizedAngleUnit;
+import org.firstinspires.ftc.teamcode.aiming.FieldAim;
+import org.firstinspires.ftc.teamcode.aiming.Turret;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
+import org.firstinspires.ftc.teamcode.shooting.Flywheels;
+import org.firstinspires.ftc.teamcode.vision.CameraMount;
+import org.firstinspires.ftc.teamcode.vision.Cell;
+import org.firstinspires.ftc.teamcode.vision.HiveTargeting;
+import org.firstinspires.ftc.teamcode.vision.StorageCamera;
+import org.firstinspires.ftc.teamcode.vision.TargetData;
 
-/**
+/**m
  * Field-centric mecanum drive with heading hold and line hold, plus the intake.
  * Heading and position come only from the Pinpoint odometry computer (and its own IMU); the Control Hub's
  * built-in IMU is never used. Pinpoint setup and the correction gains come from the Pedro autotune results
@@ -22,8 +30,20 @@ import org.firstinspires.ftc.teamcode.pedro.Constants;
  * Left stick            : move in a straight line (forward = away from driver, regardless of robot heading)
  * Right stick left/right: turn left / right (heading is held when released)
  * Right stick click    : reset "forward" to the direction the robot is facing
- * Hold left trigger     : run intake forward
+ * Hold left trigger     : run intake for ward (blocked while the storage camera sees it full)
  * Hold right trigger    : run intake backward
+ * Y                     : flywheels on / off
+ * D-pad up / down       : flywheel speed +/- 1 RPM (starts at 50, down to 0)
+ *
+ * Red / Blue TeleOps only (turret aiming, like last season: field position from odometry, fixed CELL points):
+ * A                     : turret auto-aim on / off (off = turret holds straight forward)
+ * Back / Share          : field position reset: robot placed at FieldAim.RESET pose by hand
+ *
+ * The robot must sit at FieldAim.START pose at INIT with the turret straight forward (Turret.START_DEG); odometry
+ * then always drives the aim. With USE_LIMELIGHT the Limelight only fixes small drift whenever an UP CELL is in
+ * view. The turret
+ * aims at the alliance's AUDIENCE CELL on the audience half of the field and its FAR CELL on the far half. It won't
+ * move until the Turret measurements are filled in. Driving still uses the raw Pinpoint and is not affected.
  */
 @TeleOp(name = "Drive TeleOp", group = "Competition")
 public class DriveTeleOp extends OpMode {
@@ -35,6 +55,9 @@ public class DriveTeleOp extends OpMode {
     private static final String FRONT_RIGHT_NAME = "front_right_motor";
     private static final String BACK_LEFT_NAME   = "back_left_motor";
     private static final String BACK_RIGHT_NAME  = "back_right_motor";
+
+    // Red / Blue: true = the Limelight fixes small odometry drift; false = odometry alone.
+    public static boolean USE_LIMELIGHT = true;
     private static final String INTAKE_NAME      = "intake"; // Expansion Hub motor port 0
     // Pinpoint (Control Hub I2C bus 1) name, type, offsets and directions are read from
     // Constants.localizerConfig, so re-running the Pedro tuner and pasting the new Constants updates this too.
@@ -70,7 +93,7 @@ public class DriveTeleOp extends OpMode {
     // ---------- Intake ----------
 
     // Intake motor power while a trigger is held (left = forward, right = backward).
-    private static final double INTAKE_POWER = 1.0;
+    private static final double INTAKE_POWER = 0.9;
 
     // ---------- Heading hold ----------
 
@@ -140,7 +163,15 @@ public class DriveTeleOp extends OpMode {
 
     private DcMotor frontLeft, frontRight, backLeft, backRight;
     private DcMotor intake;
+    private Flywheels flywheels; // null without turret1 / turret2 in the config
+    private boolean lastFlywheelButton = false, lastRpmUp = false, lastRpmDown = false;
     private GoBildaPinpointDriver pinpoint;
+    private StorageCamera storageCamera;
+    private FieldAim aim;            // field pose + turret angle; null unless an alliance is chosen (Red / Blue)
+    private HiveTargeting targeting; // null without an alliance or with USE_LIMELIGHT off
+    private Turret turret;           // null without an alliance or without a turret motor in the config
+    private boolean autoAim = true;
+    private boolean lastAimButton = false, lastPoseResetButton = false;
 
     // Pinpoint heading (deg) that counts as field "forward"; set at start and by the reset button.
     private double headingOffset = 0.0;
@@ -180,6 +211,20 @@ public class DriveTeleOp extends OpMode {
         intake.setDirection(DcMotorSimple.Direction.FORWARD);
         intake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
 
+        storageCamera = new StorageCamera(hardwareMap);
+        if (Flywheels.isConfigured(hardwareMap)) flywheels = new Flywheels(hardwareMap);
+
+        if (targetAlliance() != null) {
+            aim = new FieldAim(targetAlliance());
+            if (hardwareMap.tryGet(DcMotor.class, Turret.NAME) != null) turret = new Turret(hardwareMap);
+            if (USE_LIMELIGHT) {
+                targeting = new HiveTargeting(hardwareMap);
+                targeting.setAlliance(targetAlliance());
+                // The Limelight rides on the turret. Its picture is a moment old, so relocalize asks for a still robot.
+                targeting.getTracker().setTurretAngleSource(aim::turretAngleAt);
+            }
+        }
+
         String pinpointName = Constants.localizerConfig.name.get();
         pinpoint = hardwareMap.tryGet(GoBildaPinpointDriver.class, pinpointName);
         if (pinpoint == null) {
@@ -194,6 +239,8 @@ public class DriveTeleOp extends OpMode {
                 Constants.localizerConfig.yPodDirection.get());
         pinpoint.resetPosAndIMU(); // robot must sit still for a moment after init
 
+        if (targeting != null) targeting.start();
+
         telemetry.addData("Status", "Ready - point robot away from driver before start");
         telemetry.update();
     }
@@ -201,6 +248,7 @@ public class DriveTeleOp extends OpMode {
     @Override
     public void init_loop() {
         pinpoint.update();
+        if (aim != null) updateAim(false);
         telemetry.addData("Pinpoint", pinpoint.getDeviceStatus());
         telemetry.addData("Status", "Ready - point robot away from driver before start");
         telemetry.update();
@@ -252,8 +300,11 @@ public class DriveTeleOp extends OpMode {
         double speed = Math.hypot(vx, vy);
 
         // Intake: runs only while a trigger is held; both held cancel out to stopped.
+        // Forward is locked while the storage is full; backward always works so pieces can be pushed out.
+        storageCamera.update();
+        boolean intakeLocked = storageCamera.isFull();
         double intakePower = 0.0;
-        if (gamepad1.left_trigger  > INTAKE_TRIGGER_THRESHOLD) intakePower += INTAKE_POWER;
+        if (gamepad1.left_trigger  > INTAKE_TRIGGER_THRESHOLD && !intakeLocked) intakePower += INTAKE_POWER;
         if (gamepad1.right_trigger > INTAKE_TRIGGER_THRESHOLD) intakePower -= INTAKE_POWER;
         intake.setPower(intakePower);
 
@@ -384,7 +435,11 @@ public class DriveTeleOp extends OpMode {
         frontRight.setPower(fr);
         backRight.setPower(br);
 
-        telemetry.addData("Intake", intakePower > 0 ? "FORWARD" : intakePower < 0 ? "BACKWARD" : "off");
+        telemetry.addData("Intake", (intakePower > 0 ? "FORWARD" : intakePower < 0 ? "BACKWARD" : "off")
+                + (intakeLocked ? "  (LOCKED: storage full)" : ""));
+        telemetry.addData("Storage", "%d in view  (camera %s)", storageCamera.getCount(), storageCamera.getStatus());
+        updateFlywheels();
+        if (aim != null) updateAim(true);
         telemetry.addData("Heading", "%.1f°  (%.0f°/s)", heading, yawRate);
         telemetry.addData("Heading Hold", !headingHoldEnabled() ? "DISABLED" : headingLocked ? String.format("ON (target %.1f°)", targetHeading) : "off");
         telemetry.addData("Odometry X / Y", "%.1f  %.1f in  (%s)", x, y, pinpoint.getDeviceStatus());
@@ -401,6 +456,94 @@ public class DriveTeleOp extends OpMode {
         backLeft.setPower(0);
         backRight.setPower(0);
         intake.setPower(0);
+        storageCamera.close();
+        if (flywheels != null) flywheels.stop();
+        if (targeting != null) targeting.stop();
+        if (turret != null) turret.release();
+    }
+
+    /**
+     * Field pose + turret aim (+ Limelight drift fix with USE_LIMELIGHT), every loop (also
+     * during INIT, where the turret doesn't move). Needs pinpoint.update() already called this loop. Adds its own
+     * telemetry lines.
+     */
+    private void updateAim(boolean started) {
+        double odoX = pinpoint.getPosX(DistanceUnit.INCH), odoY = pinpoint.getPosY(DistanceUnit.INCH);
+        double odoHeading = pinpoint.getHeading(AngleUnit.RADIANS);
+
+        boolean aimButton = gamepad1.a;
+        if (aimButton && !lastAimButton) autoAim = !autoAim;
+        lastAimButton = aimButton;
+
+        boolean poseResetButton = gamepad1.back;
+        if (poseResetButton && !lastPoseResetButton) {
+            aim.resetPose(odoX, odoY, odoHeading);
+            gamepad1.rumbleBlips(2);
+        }
+        lastPoseResetButton = poseResetButton;
+
+        // Pose (and turret angle) first, so the tracker can look up the turret angle for each picture.
+        aim.update(System.currentTimeMillis(), odoX, odoY, odoHeading, turret == null ? 0.0 : turret.getAngleRad());
+
+        TargetData target = null;
+        if (targeting != null) {
+            // Only track the CELL being aimed at (by field half), so the Limelight never locks onto the HIVE's other,
+            // tipped-down CELL. The drift fix uses every tag in the picture either way.
+            targeting.setCell(aim.getCell());
+            targeting.update();
+            target = targeting.getTarget();
+            aim.correct(targeting.getTracker().getLastEstimates());
+        }
+        if (turret != null && started) turret.aimAt(autoAim ? aim.getTurretDeg() : Turret.START_DEG);
+
+        String turretState = turret == null ? "no motor \"" + Turret.NAME + "\" in config"
+                : !Turret.isConfigured() ? "not measured, won't move"
+                : !autoAim ? "auto-aim OFF (A), forward"
+                : !started ? "aims after START"
+                : String.format("%.1f° → %.1f°%s%s", turret.getAngleDeg(), turret.getTargetDeg(),
+                        turret.isOnTarget() ? "  on target" : "", turret.isTargetClipped() ? "  OUT OF RANGE" : "");
+        telemetry.addData("Turret", turretState);
+        // Raw encoder count, for measuring Turret.TICKS_PER_DEG and the limits by turning the turret by hand.
+        if (turret != null) telemetry.addData("Turret ticks", turret.getTicks());
+        telemetry.addData("Aim", "%s  %.1f°  %.0f in", aim.getCell(), aim.getTurretDeg(), aim.getDistanceIn());
+        telemetry.addData("Field pose", "%.1f, %.1f in  %.1f°", aim.getX(), aim.getY(), aim.getHeadingDeg());
+        if (targeting != null) {
+            if (!CameraMount.MEASURED) telemetry.addLine("!! CameraMount not measured: Limelight drift fix is off !!");
+            telemetry.addData("Limelight", "%s, %d tags, target %s %s", targeting.getVision().getStatus(),
+                    targeting.getVision().getTags().size(), target.status, target.cell == null ? "" : target.cell);
+            telemetry.addData("Drift fix", "%s  (used %d, ignored %d)", aim.getLastNote(), aim.getAccepted(),
+                    aim.getRejected());
+        }
+    }
+
+    /** Y toggles the flywheels, D-pad up / down changes their speed. Adds its own telemetry line. */
+    private void updateFlywheels() {
+        if (flywheels == null) {
+            telemetry.addData("Flywheels", "no \"%s\" / \"%s\" in config", Flywheels.NAME_1, Flywheels.NAME_2);
+            return;
+        }
+        if (gamepad1.y && !lastFlywheelButton) flywheels.setOn(!flywheels.isOn());
+        if (gamepad1.dpad_up && !lastRpmUp) flywheels.setTargetRpm(flywheels.getTargetRpm() + Flywheels.RPM_STEP);
+        if (gamepad1.dpad_down && !lastRpmDown) flywheels.setTargetRpm(flywheels.getTargetRpm() - Flywheels.RPM_STEP);
+        lastFlywheelButton = gamepad1.y;
+        lastRpmUp = gamepad1.dpad_up;
+        lastRpmDown = gamepad1.dpad_down;
+        flywheels.update();
+
+        telemetry.addData("Flywheels", "%s  target %.0f RPM  |  1: %.0f  2: %.0f  power %.0f%%%s",
+                flywheels.isOn() ? "ON" : "off (Y)", flywheels.getTargetRpm(), flywheels.getRpm1(),
+                flywheels.getRpm2(), flywheels.getPower() * 100,
+                flywheels.isKicking() ? "  KICK" : flywheels.isAtSpeed() ? "  READY" : "");
+        telemetry.addData("Battery", "%.2f V  (shooter tuned at %.2f V)", flywheels.getBatteryVoltage(),
+                Flywheels.TUNED_VOLTAGE);
+    }
+
+    /**
+     * Alliance whose HIVE the turret aims at (and whose tags the Limelight tracks with USE_LIMELIGHT). null = no aiming.
+     * {@link RedDriveTeleOp} and {@link BlueDriveTeleOp} set it.
+     */
+    protected Cell.Alliance targetAlliance() {
+        return null;
     }
 
     /** Whether heading hold corrects unwanted rotation. {@link DriveTeleOpNoHeading} turns it off. */
