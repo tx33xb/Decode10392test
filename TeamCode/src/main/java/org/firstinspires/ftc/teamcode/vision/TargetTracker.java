@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.LongToDoubleFunction;
 
 /**
  * Picks one CELL from the tags in view and turns its per-tag opening estimates into a steady {@link TargetData}.
@@ -50,6 +51,8 @@ public class TargetTracker {
 
     private Cell.Alliance allianceFilter = null;
     private Cell cellFilter = null;
+    /** Turret angle (rad, + = counter-clockwise) at a given wall-clock ms; 0 = camera not on a turret. */
+    private LongToDoubleFunction turretAngleAt = t -> 0.0;
 
     private Cell cell = null;
     private Vec3 filtered = null;
@@ -68,6 +71,14 @@ public class TargetTracker {
     public void setAlliance(Cell.Alliance alliance) {
         allianceFilter = alliance;
         if (cell != null && alliance != null && cell.alliance != alliance) reset();
+    }
+
+    /**
+     * Where the turret pointed at a given time (wall-clock ms, radians, + = counter-clockwise), so each frame is
+     * turned back by the angle the turret had when that picture was taken. E.g. {@code HiveLocalizer::turretAngleAt}.
+     */
+    public void setTurretAngleSource(LongToDoubleFunction source) {
+        turretAngleAt = source == null ? t -> 0.0 : source;
     }
 
     /** Only track this CELL; null = pick automatically. */
@@ -106,7 +117,8 @@ public class TargetTracker {
         List<TargetSolver.OpeningEstimate> all = new ArrayList<>();
         double minUp = Math.cos(Math.toRadians(MAX_TAG_TILT_DEG));
         for (TagObservation obs : tags) {
-            TargetSolver.OpeningEstimate e = TargetSolver.estimate(obs);
+            Transform3d robotFromCamera = CameraMount.robotFromCamera(turretAngleAt.applyAsDouble(obs.captureMs));
+            TargetSolver.OpeningEstimate e = TargetSolver.estimate(obs, robotFromCamera);
             if (e == null) continue;
             all.add(e);
             if (allianceFilter != null && e.tag.alliance != allianceFilter) continue;

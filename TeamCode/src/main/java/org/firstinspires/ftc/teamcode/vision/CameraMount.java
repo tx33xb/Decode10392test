@@ -13,23 +13,44 @@ public final class CameraMount {
     // ---------- MEASURE THESE ON THE ROBOT (all 0 until measured) ----------
 
     // Lens center relative to the robot center, inches.
-    public static double FORWARD_IN = 0.0;   // + = in front of robot center
+    public static double FORWARD_IN = 2.5;   // + = in front of robot center
     public static double LEFT_IN    = 0.0;   // + = left of robot center
-    public static double HEIGHT_IN  = 0.0;   // above the floor
+    public static double HEIGHT_IN  = 15.9;  // above the floor
 
     // Camera aim, degrees.
-    public static double PITCH_UP_DEG = 0.0; // + = tilted up from level
+    public static double PITCH_UP_DEG = 30.0; // + = tilted up from level
     public static double YAW_LEFT_DEG = 0.0; // + = turned left from straight ahead
     public static double ROLL_DEG     = 0.0; // + = camera rolled clockwise seen from behind (its left side up)
 
     /** Set true once the numbers above are measured; the test OpMode warns until then. */
-    public static boolean MEASURED = false;
+    public static boolean MEASURED = true;
+
+    // ---------- Turret (the Limelight rides on it) ----------
+    // The numbers above are the camera's pose with the turret at 0° (pointing straight forward). The camera then
+    // swings with the turret around this vertical axis, so measure them with the turret at 0°.
+
+    /** Turret's turning axis relative to the robot center, inches. */
+    public static double TURRET_PIVOT_FORWARD_IN = -3.8;
+    public static double TURRET_PIVOT_LEFT_IN    = 0.0;
 
     private CameraMount() {}
 
     /**
-     * T_robot_camera: maps a point in the Limelight's camera frame (x right, y down, z out of the lens) into the
-     * robot frame. Rebuilt on each call so values edited at runtime take effect.
+     * T_robot_camera with the turret turned {@code turretRad} (+ = counter-clockwise seen from above, 0 = forward):
+     * the turret-at-0° camera pose rotated about the turret's axis.
+     */
+    public static Transform3d robotFromCamera(double turretRad) {
+        if (turretRad == 0.0) return robotFromCamera();
+        Vec3 pivot = new Vec3(TURRET_PIVOT_FORWARD_IN, TURRET_PIVOT_LEFT_IN, 0.0);
+        return Transform3d.translation(pivot)
+                .then(Transform3d.rotZ(turretRad))
+                .then(Transform3d.translation(pivot.negate()))
+                .then(robotFromCamera());
+    }
+
+    /**
+     * T_robot_camera with the turret at 0°: maps a point in the Limelight's camera frame (x right, y down, z out
+     * of the lens) into the robot frame. Rebuilt on each call so values edited at runtime take effect.
      */
     public static Transform3d robotFromCamera() {
         // Camera axes written in the robot frame for a level, forward-facing camera:

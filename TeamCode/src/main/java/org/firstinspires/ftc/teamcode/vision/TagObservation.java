@@ -26,15 +26,26 @@ public class TagObservation {
     public final Pose3D targetPoseRobotSpace;
     /** Control Hub wall-clock time (ms, System.currentTimeMillis) the frame containing this tag was received. */
     public final long timestampMs;
+    /**
+     * Same clock, when the picture was taken: {@link #timestampMs} minus the Limelight's capture + processing
+     * latency. Robot pose and turret angle are looked up at this time, since both may have moved since.
+     */
+    public final long captureMs;
 
-    TagObservation(LLResultTypes.FiducialResult fr, long timestampMs) {
+    TagObservation(LLResultTypes.FiducialResult fr, long timestampMs, long captureMs) {
         this(fr.getFiducialId(), fr.getTargetXDegrees(), fr.getTargetYDegrees(), fr.getTargetArea(),
-                fr.getTargetPoseCameraSpace(), fr.getTargetPoseRobotSpace(), timestampMs);
+                fr.getTargetPoseCameraSpace(), fr.getTargetPoseRobotSpace(), timestampMs, captureMs);
     }
 
     /** From raw values, e.g. to replay or simulate detections. */
     public TagObservation(int id, double txDeg, double tyDeg, double areaPercent,
                           Pose3D targetPoseCameraSpace, Pose3D targetPoseRobotSpace, long timestampMs) {
+        this(id, txDeg, tyDeg, areaPercent, targetPoseCameraSpace, targetPoseRobotSpace, timestampMs, timestampMs);
+    }
+
+    public TagObservation(int id, double txDeg, double tyDeg, double areaPercent,
+                          Pose3D targetPoseCameraSpace, Pose3D targetPoseRobotSpace, long timestampMs,
+                          long captureMs) {
         this.id = id;
         this.txDeg = txDeg;
         this.tyDeg = tyDeg;
@@ -42,6 +53,7 @@ public class TagObservation {
         this.targetPoseCameraSpace = usablePose(targetPoseCameraSpace);
         this.targetPoseRobotSpace = usablePose(targetPoseRobotSpace);
         this.timestampMs = timestampMs;
+        this.captureMs = captureMs;
     }
 
     public boolean hasPose() {

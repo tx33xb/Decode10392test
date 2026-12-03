@@ -6,6 +6,7 @@ import com.qualcomm.hardware.limelightvision.Limelight3A;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -14,6 +15,10 @@ import java.util.List;
  * {@link #getStatus()} and {@link #getTags()}. Never throws or returns null after construction.
  *
  * This only reports what the camera sees; HIVE/CELL meaning and targeting math live elsewhere.
+ *
+ * Python SnapScript pipelines (written on the Limelight itself) are supported as a plain value bridge:
+ * {@link #setPythonInputs} sends numbers to the script (its llrobot array) and {@link #getPythonOutput} returns the
+ * numbers the script returned (its llpython array). What those numbers mean is up to the script.
  */
 public class LimelightVision {
 
@@ -21,9 +26,14 @@ public class LimelightVision {
     public static final String DEVICE_NAME = "limelight";
 
     // Limelight pipeline set up for AprilTags (36h11, 82.55 mm tag size, full 3D enabled).
-    // Index 1 is what last season's code used for the AprilTag pipeline on this camera.
+    // Index 0 ("HIVE AprilTags"): the pipeline the Limelight starts in, so its web page shows these settings.
     // The test OpMode shows the running pipeline's type so this can be checked.
-    public static final int DEFAULT_PIPELINE = 1;
+    public static final int DEFAULT_PIPELINE = 0;
+    // Copies of the default pipeline with only one alliance's HIVE tags in the ID filter (red 30-37, blue 38-45).
+    // Keep both at DEFAULT_PIPELINE: the drift fix uses the other alliance's HIVE as a landmark too, and the
+    // turret already ignores the other alliance's CELLS in code.
+    public static final int RED_PIPELINE = DEFAULT_PIPELINE;
+    public static final int BLUE_PIPELINE = DEFAULT_PIPELINE;
 
     // How often the Control Hub asks the Limelight for new results.
     private static final int POLL_RATE_HZ = 100;
@@ -59,6 +69,12 @@ public class LimelightVision {
     private long lastFrameMs = 0;
     private boolean newFrame = false;
 
+    // Python SnapScript bridge.
+    private static final int PYTHON_ARRAY_SIZE = 32;
+    private double[] pythonInputs = null; // what the script should get; null = nothing set
+    private double[] sentInputs = null;   // what it last got
+    private double[] pythonOutput = new double[PYTHON_ARRAY_SIZE];
+
     public LimelightVision(HardwareMap hardwareMap) {
         limelight = hardwareMap.tryGet(Limelight3A.class, DEVICE_NAME);
         if (limelight == null) {
@@ -71,6 +87,7 @@ public class LimelightVision {
         limelight.pipelineSwitch(pipeline);
         limelight.start();
         started = true;
+        sentInputs = null;
     }
 
     public void stop() {
@@ -83,12 +100,22 @@ public class LimelightVision {
     public void setPipeline(int index) {
         pipeline = index;
         if (started) limelight.pipelineSwitch(index);
+        sentInputs = null;
+    }
+
+    /**
+     * Numbers for a Python SnapScript (its llrobot array, up to 32). Sent on the next {@link #update()}, and only
+     * when they changed, since each send is a network request.
+     */
+    public void setPythonInputs(double... inputs) {
+        pythonInputs = Arrays.copyOf(inputs, Math.min(inputs.length, PYTHON_ARRAY_SIZE));
     }
 
     /** Reads the latest Limelight result. Call once per loop. */
     public void update() {
         tags = Collections.emptyList();
         newFrame = false;
+        Arrays.fill(pythonOutput, 0.0);
 
         if (!started) {
             status = Status.NOT_STARTED;
@@ -97,6 +124,10 @@ public class LimelightVision {
         if (!limelight.isConnected()) {
             status = Status.DISCONNECTED;
             return;
+        }
+        if (pythonInputs != null && pythonInputs.length > 0 && !Arrays.equals(pythonInputs, sentInputs)
+                && limelight.updatePythonInputs(pythonInputs)) {
+            sentInputs = pythonInputs;
         }
 
         // Before the first result arrives the SDK returns an empty result with a zero timestamp.
@@ -126,6 +157,10 @@ public class LimelightVision {
             return;
         }
 
+        // A Python pipeline's numbers (all zeros on other pipeline types). A Python pipeline reports no fiducials,
+        // so its status below is NO_TAGS unless the script's numbers are used instead.
+        pythonOutput = result.getPythonOutput();
+
         // isValid() is the Limelight's "has targets" flag.
         List<LLResultTypes.FiducialResult> fiducials = result.getFiducialResults();
         if (!result.isValid() || fiducials == null || fiducials.isEmpty()) {
@@ -133,12 +168,21 @@ public class LimelightVision {
             return;
         }
 
+        long captureMs = frameMs - Math.round(latencyMs);
         List<TagObservation> seen = new ArrayList<>(fiducials.size());
         for (LLResultTypes.FiducialResult fr : fiducials) {
-            if (fr != null) seen.add(new TagObservation(fr, frameMs));
+            if (fr != null) seen.add(new TagObservation(fr, frameMs, captureMs));
         }
         tags = Collections.unmodifiableList(seen);
         status = tags.isEmpty() ? Status.NO_TAGS : Status.OK;
+    }
+
+    /**
+     * The numbers the running Python SnapScript returned (its llpython array, always 32 long) from the latest fresh
+     * frame on the requested pipeline; all zeros otherwise.
+     */
+    public double[] getPythonOutput() {
+        return pythonOutput;
     }
 
     public Status getStatus() {

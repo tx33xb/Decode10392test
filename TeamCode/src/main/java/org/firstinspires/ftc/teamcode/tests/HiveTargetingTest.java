@@ -8,6 +8,7 @@ import org.firstinspires.ftc.teamcode.shooting.ShotSelector;
 import org.firstinspires.ftc.teamcode.vision.CameraMount;
 import org.firstinspires.ftc.teamcode.vision.Cell;
 import org.firstinspires.ftc.teamcode.vision.HiveTargeting;
+import org.firstinspires.ftc.teamcode.vision.LimelightStream;
 import org.firstinspires.ftc.teamcode.vision.LimelightVision;
 import org.firstinspires.ftc.teamcode.vision.TargetData;
 import org.firstinspires.ftc.teamcode.vision.TargetSolver;
@@ -19,11 +20,15 @@ import org.firstinspires.ftc.teamcode.vision.Vec3;
  *
  * X: alliance filter (any / RED / BLUE)
  * Y: game piece for the shot suggestion (POLLEN / NECTAR)
+ *
+ * Runs during INIT too, so the Limelight's video can be watched next to the numbers: press INIT, then on the
+ * Driver Hub open the menu and choose Camera Stream (the Driver Hub only shows it during INIT).
  */
 @TeleOp(name = "Test: HIVE Targeting", group = "Test")
 public class HiveTargetingTest extends OpMode {
 
     private HiveTargeting targeting;
+    private LimelightStream stream;
     private Cell.Alliance alliance = null;
     private GamePiece piece = GamePiece.POLLEN;
     private boolean lastX = false, lastY = false;
@@ -31,18 +36,21 @@ public class HiveTargetingTest extends OpMode {
     @Override
     public void init() {
         targeting = new HiveTargeting(hardwareMap);
-        telemetry.addData("Status", CameraMount.MEASURED ? "Ready"
-                : "Ready - CameraMount not measured yet, positions will be wrong");
-        telemetry.update();
+        targeting.start();
+        stream = new LimelightStream(hardwareMap);
     }
 
     @Override
-    public void start() {
-        targeting.start();
+    public void init_loop() {
+        show();
     }
 
     @Override
     public void loop() {
+        show();
+    }
+
+    private void show() {
         if (gamepad1.x && !lastX) {
             alliance = alliance == null ? Cell.Alliance.RED : alliance == Cell.Alliance.RED ? Cell.Alliance.BLUE : null;
             targeting.setAlliance(alliance);
@@ -58,6 +66,8 @@ public class HiveTargetingTest extends OpMode {
         if (!CameraMount.MEASURED) telemetry.addLine("!! CameraMount not measured: positions are wrong !!");
         telemetry.addData("Camera", "%s, %d tags, %d ms old", vision.getStatus(), vision.getTags().size(),
                 vision.getStalenessMs());
+        telemetry.addData("Video", "%s  (Driver Hub menu, Camera Stream, during INIT)",
+                stream.isConnected() ? "streaming" : "connecting to " + stream.getUrl());
         telemetry.addData("Alliance filter (X)", alliance == null ? "any" : alliance);
         telemetry.addLine();
         telemetry.addData("Target", "%s %s  conf %.2f  (%d tags, %d ms)",
@@ -85,6 +95,7 @@ public class HiveTargetingTest extends OpMode {
 
     @Override
     public void stop() {
+        if (stream != null) stream.stop();
         if (targeting != null) targeting.stop();
     }
 }

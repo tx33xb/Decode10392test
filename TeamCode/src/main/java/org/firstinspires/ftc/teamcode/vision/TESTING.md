@@ -21,7 +21,7 @@ Each has a single switch to flip if it's wrong.
 - Set the Limelight's **camera pose in robot space to all zeros**. That setting isn't used, because mounting is
   applied in `CameraMount` only. Leaving it at zero makes "robot space" in step 1 equal to camera space,
   which is a quick sanity check that nothing applies the mount twice.
-- If the pipeline index isn't 1, change `LimelightVision.DEFAULT_PIPELINE`.
+- The AprilTag pipeline is index 0 ("HIVE AprilTags"); if it moves, change `LimelightVision.DEFAULT_PIPELINE`.
 
 ## 1. Detection (Phase 1)
 
@@ -97,6 +97,12 @@ Mark positions at 36, 60, 84, 108 in (horizontal) from the opening center, strai
 At each, record `Horiz dist` against the tape. Error should grow slowly with distance (aim for <3% straight on).
 If every reading is off by the same percentage, check the pipeline's tag size (82.55 mm) first.
 
+**Detection range**: the CELL tags face the floor, so from far away they're seen nearly edge-on. Simulation with
+the camera at 3 in high and 30° pitch gives about 66 in for pipeline 0's settings (960x720, downscale 3). Measure
+the real limit: back away from a CELL (or a 3.25 in tag taped facing down at CELL height) until tags drop out,
+and note the horizontal distance and the tag height. If it's well under `HiveLocalizer.LEARN_MAX_RANGE_IN`
+(100 in), lower that to the real range. Beyond this range the turret aims from the map only.
+
 Set `TargetTracker.AIM_ORIGIN` to the shooter's exit point (robot frame, inches) once known. Distances and
 angles are then measured from there.
 
@@ -138,11 +144,40 @@ log `getTarget()`. Check that:
   different robot positions.
 - Nothing in vision touches the drivetrain, Pinpoint or Pedro (it doesn't create or command any of them).
 
+## 10. Turret + drift fix (after steps 1–9 pass)
+
+Run **Test: Turret Aim + Drift Fix**. Turret straight forward (`Turret.START_DEG`) and robot still when INIT is
+pressed. It drives nothing: push the robot by hand.
+
+**Measure the turret first** (A off = turret floats, telemetry shows its encoder ticks):
+
+| Measure | Set |
+|---|---|
+| Turn the turret one full turn left by hand | `Turret.TICKS_PER_DEG` = ticks / 360; if the ticks went down, set `Turret.REVERSED` instead and redo |
+| Turn it as far right / left as the wires allow | `Turret.MIN_DEG` (negative) / `Turret.MAX_DEG` (positive), a few degrees inside the real stops |
+| Turret axis from the robot center | `CameraMount.TURRET_PIVOT_FORWARD_IN` / `LEFT_IN` |
+| Camera pose with the turret at 0° | `CameraMount.*` as in step 0 |
+
+**Camera on the turret**: A off, robot still, a CELL in view. Turn the turret by hand a little left and right while
+it still sees the tags: `Aim` (VISION) should stay within ~1° of the same angle. If it swings with the turret, the
+turret sign or pivot is wrong.
+
+**Placing a CELL (map)**: hold the robot still within 100 in of a CELL with 2+ tags in view: `Map RED_FAR placing
+…%` then `placed`. Push the robot away and back: the placed position should stay put.
+
+**Drift fix**: push the robot around for a minute (or bump the odometry by lifting and sliding it). `Drift fix`
+grows, `Fixed pose` stays right while `Odometry` wanders. `ignored` should stay near 0; if it climbs, a tag pose is
+being misread (check steps 1–3).
+
+**Aiming**: press A. The turret turns to the CELL, `Aim` says MAP once the CELL is placed. Rotate the robot by hand:
+the turret keeps pointing at the CELL, also when the tags leave the picture. Out of reach shows `OUT OF RANGE` and
+it waits at the nearest limit.
+
 ## Settings summary
 
 | Setting | Where | Default |
 |---|---|---|
-| Pipeline index | `LimelightVision.DEFAULT_PIPELINE` | 1 |
+| Pipeline index | `LimelightVision.DEFAULT_PIPELINE` | 0 |
 | Max result age | `LimelightVision.MAX_STALENESS_MS` | 100 ms |
 | Camera mount | `CameraMount.*` | 0 (**measure**) |
 | Angle order | `TargetSolver.ROTATION_Z_Y_X` | true (**verify**) |
@@ -153,3 +188,6 @@ log `getTarget()`. Check that:
 | Filtering | `TargetTracker.*` | see comments |
 | Shot tables | `ShotCalibration` | empty (**measure**) |
 | Min confidence to suggest a shot | `ShotSelector.MIN_CONFIDENCE` | 0.6 |
+| Turret motor, ticks/deg, limits, start angle | `Turret.*` | 0 (**measure**; won't move until set) |
+| Turret axis | `CameraMount.TURRET_PIVOT_*` | 0 (**measure**) |
+| Drift fix learning / correction | `HiveLocalizer.*` | see comments |

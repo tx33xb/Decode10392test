@@ -37,8 +37,12 @@ public class HiveTargeting implements TargetProvider {
         tracker.update(vision);
     }
 
+    /** Also switches the Limelight to that alliance's pipeline, so the other alliance's tags are never detected. */
     public void setAlliance(Cell.Alliance alliance) {
         tracker.setAlliance(alliance);
+        if (alliance == Cell.Alliance.RED) vision.setPipeline(LimelightVision.RED_PIPELINE);
+        else if (alliance == Cell.Alliance.BLUE) vision.setPipeline(LimelightVision.BLUE_PIPELINE);
+        else vision.setPipeline(LimelightVision.DEFAULT_PIPELINE);
     }
 
     public void setCell(Cell cell) {

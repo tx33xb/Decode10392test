@@ -48,35 +48,48 @@ public final class TargetSolver {
         public final double areaPercent;
         /** Wall-clock ms the frame was received (see {@link TagObservation#timestampMs}). */
         public final long timestampMs;
+        /** Wall-clock ms the picture was taken (see {@link TagObservation#captureMs}). */
+        public final long captureMs;
 
         OpeningEstimate(HiveTag tag, Vec3 aimPointRobot, Vec3 tagRobot, Vec3 tagZAxisRobot,
-                        double areaPercent, long timestampMs) {
+                        double areaPercent, long timestampMs, long captureMs) {
             this.tag = tag;
             this.aimPointRobot = aimPointRobot;
             this.tagRobot = tagRobot;
             this.tagZAxisRobot = tagZAxisRobot;
             this.areaPercent = areaPercent;
             this.timestampMs = timestampMs;
+            this.captureMs = captureMs;
         }
     }
 
-    /** Estimate for one observed tag, or null if it isn't a HIVE tag or has no 3D pose. */
+    /** Estimate for one observed tag with the turret at 0°, or null if it isn't a HIVE tag or has no 3D pose. */
     public static OpeningEstimate estimate(TagObservation obs) {
+        return estimate(obs, CameraMount.robotFromCamera());
+    }
+
+    /** Same, with the camera's mounting at the moment the frame was taken (e.g. turned with the turret). */
+    public static OpeningEstimate estimate(TagObservation obs, Transform3d robotFromCamera) {
         HiveTag tag = HiveTag.fromId(obs.id);
         if (tag == null || !obs.hasPose()) return null;
         Transform3d cameraFromTag = cameraFromTag(obs.targetPoseCameraSpace);
-        return estimate(tag, cameraFromTag, CameraMount.robotFromCamera(), obs.areaPercent, obs.timestampMs);
+        return estimate(tag, cameraFromTag, robotFromCamera, obs.areaPercent, obs.timestampMs, obs.captureMs);
     }
 
     /** Pure math part, separate so it can be checked off the robot. */
     public static OpeningEstimate estimate(HiveTag tag, Transform3d cameraFromTag, Transform3d robotFromCamera,
                                            double areaPercent, long timestampMs) {
+        return estimate(tag, cameraFromTag, robotFromCamera, areaPercent, timestampMs, timestampMs);
+    }
+
+    public static OpeningEstimate estimate(HiveTag tag, Transform3d cameraFromTag, Transform3d robotFromCamera,
+                                           double areaPercent, long timestampMs, long captureMs) {
         Transform3d robotFromTag = robotFromCamera.then(cameraFromTag);
         return new OpeningEstimate(tag,
                 robotFromTag.apply(TagOffsets.aimPointInTag(tag)),
                 robotFromTag.translation,
                 robotFromTag.zAxis(),
-                areaPercent, timestampMs);
+                areaPercent, timestampMs, captureMs);
     }
 
     /** T_camera_tag from the Limelight's camera-space tag pose, in inches. */
