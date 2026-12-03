@@ -9,7 +9,7 @@ package org.firstinspires.ftc.teamcode.vision;
  *     TargetData t = targeting.getTarget();
  *     if (t.isValid()) {
  *         Pose p = follower.pose();   // com.pedropathing.math.Pose, heading in radians
- *         Vec3 onField = t.fieldPosition(p.x(), p.y(), p.heading());
+ *         Vec3 onField = t.fieldsPosition(p.x(), p.y(), p.heading());
  *     }
  * </pre>
  */
