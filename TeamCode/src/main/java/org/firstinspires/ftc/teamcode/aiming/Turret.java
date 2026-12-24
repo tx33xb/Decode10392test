@@ -10,7 +10,8 @@ import com.qualcomm.robotcore.hardware.HardwareMap;
  * + = counter-clockwise seen from above (turned left), same as the rest of the targeting code.
  *
  * The encoder only counts from where the turret was when the OpMode initialized, so the turret must be at
- * {@link #START_DEG} at INIT (e.g. pushed against a stop or lined up with a mark).
+ * {@link #START_DEG} at INIT (e.g. pushed against a stop or lined up with a mark), unless the OpMode knows where it
+ * is some other way and calls {@link #setCurrentAngle} (TeleOp after an auto: the auto's last turret angle).
  *
  * It refuses to move until {@link #TICKS_PER_DEG} and the limits are filled in, so an unmeasured turret can't
  * spin into its wires. Until then it floats and the test OpMode shows the encoder count, so the numbers can be
@@ -34,14 +35,19 @@ public class Turret {
 
     // ---------- Motion ----------
 
-    /** Most power the turret may use. */
-    public static double MAX_POWER = 0.5;
+    /** Most power the turret may use when turning to aim. */
+    public static double MAX_POWER = 0.7;
+    /** Power for holding straight forward ({@link #home}): full, so a hit or hard driving can't push it off. */
+    public static double HOLD_POWER = 1.0;
+    /** The motor counts as there within this many encoder ticks (2.2 ticks = 1°); the SDK default is 5. */
+    public static int TARGET_TOLERANCE_TICKS = 2;
     /** Counts as on target within this (deg). */
     public static double TOLERANCE_DEG = 1.0;
 
     private final DcMotorEx motor;
     private boolean holding = false;
     private double targetDeg = 0.0;
+    private double zeroDeg = START_DEG; // turret angle at encoder count 0
     private boolean targetClipped = false;
 
     public Turret(HardwareMap hardwareMap) {
@@ -52,6 +58,14 @@ public class Turret {
         motor.setDirection(REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
         motor.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
         release();
+    }
+
+    /**
+     * The turret is at {@code deg} right now (instead of {@link #START_DEG}): e.g. where the auto left it. Call before
+     * it moves. Needs {@link #TICKS_PER_DEG}.
+     */
+    public void setCurrentAngle(double deg) {
+        zeroDeg = TICKS_PER_DEG == 0.0 ? START_DEG : deg - motor.getCurrentPosition() / TICKS_PER_DEG;
     }
 
     /** True once the measurements above are filled in. */
@@ -65,7 +79,7 @@ public class Turret {
 
     /** Current angle (deg); only meaningful once {@link #TICKS_PER_DEG} is set. */
     public double getAngleDeg() {
-        return TICKS_PER_DEG == 0.0 ? START_DEG : START_DEG + motor.getCurrentPosition() / TICKS_PER_DEG;
+        return TICKS_PER_DEG == 0.0 ? zeroDeg : zeroDeg + motor.getCurrentPosition() / TICKS_PER_DEG;
     }
 
     public double getAngleRad() {
@@ -96,13 +110,7 @@ public class Turret {
             best = toMin < toMax ? MIN_DEG : MAX_DEG;
         }
         targetDeg = best;
-        motor.setTargetPosition((int) Math.round((targetDeg - START_DEG) * TICKS_PER_DEG));
-        if (!holding) {
-            motor.setMode(DcMotor.RunMode.RUN_TO_POSITION);
-            motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
-            holding = true;
-        }
-        motor.setPower(MAX_POWER);
+        holdAt(ticksFor(targetDeg), MAX_POWER);
     }
 
     /**
@@ -111,6 +119,25 @@ public class Turret {
      */
     public void drivePower(double power) {
         if (holding) release();
+        motor.setPower(power);
+    }
+
+    /** Back to {@link #START_DEG} (straight forward). Before measuring: back to encoder count 0. */
+    public void home() {
+        targetClipped = false;
+        targetDeg = START_DEG;
+        holdAt(TICKS_PER_DEG == 0.0 ? 0 : ticksFor(START_DEG), HOLD_POWER);
+    }
+
+    /** Runs to and holds this encoder count with this much power. */
+    private void holdAt(int ticks, double power) {
+        motor.setTargetPosition(ticks);
+        if (!holding) {
+            motor.setMode(DcMotor.RunMode.RUN_TO_POSITION);
+            motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+            holding = true;
+        }
+        motor.setTargetPositionTolerance(TARGET_TOLERANCE_TICKS);
         motor.setPower(power);
     }
 
@@ -137,6 +164,10 @@ public class Turret {
 
     public boolean isOnTarget() {
         return holding && Math.abs(getAngleDeg() - targetDeg) <= TOLERANCE_DEG;
+    }
+
+    private int ticksFor(double deg) {
+        return (int) Math.round((deg - zeroDeg) * TICKS_PER_DEG);
     }
 
     private static double wrapDeg(double deg) {

@@ -1,5 +1,6 @@
 package org.firstinspires.ftc.teamcode.teleop;
 
+import com.pedropathing.controllers.Controller;
 import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
 import com.qualcomm.robotcore.eventloop.opmode.OpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
@@ -11,36 +12,50 @@ import com.qualcomm.robotcore.util.Range;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.UnnormalizedAngleUnit;
+import org.firstinspires.ftc.teamcode.aiming.AutoHandoff;
 import org.firstinspires.ftc.teamcode.aiming.FieldAim;
+import org.firstinspires.ftc.teamcode.aiming.FieldPoses;
 import org.firstinspires.ftc.teamcode.aiming.Turret;
 import org.firstinspires.ftc.teamcode.pedro.Constants;
 import org.firstinspires.ftc.teamcode.shooting.Flywheels;
+import org.firstinspires.ftc.teamcode.shooting.Ramp;
 import org.firstinspires.ftc.teamcode.vision.CameraMount;
 import org.firstinspires.ftc.teamcode.vision.Cell;
 import org.firstinspires.ftc.teamcode.vision.HiveTargeting;
 import org.firstinspires.ftc.teamcode.vision.StorageCamera;
 import org.firstinspires.ftc.teamcode.vision.TargetData;
 
-/**m
+import java.util.Locale;
+
+/**
  * Field-centric mecanum drive with heading hold and line hold, plus the intake.
  * Heading and position come only from the Pinpoint odometry computer (and its own IMU); the Control Hub's
  * built-in IMU is never used. Pinpoint setup and the correction gains come from the Pedro autotune results
  * in {@link Constants}.
  *
+ * GAMEPAD 1 (driver): driving, intake and flywheels
  * Left stick            : move in a straight line (forward = away from driver, regardless of robot heading)
  * Right stick left/right: turn left / right (heading is held when released)
- * Right stick click    : reset "forward" to the direction the robot is facing
- * Hold left trigger     : run intake for ward (blocked while the storage camera sees it full)
- * Hold right trigger    : run intake backward
- * Y                     : flywheels on / off
- * D-pad up / down       : flywheel speed +/- 1 RPM (starts at 50, down to 0)
+ * Right stick click (R3): reset "forward" to the direction the robot is facing
+ * Hold left trigger (L2): run intake forward (blocked while the storage camera sees it full)
+ * Hold right trigger(R2): run intake backward
+ * Y / △ Triangle        : flywheels on / off (they turn off by themselves 7 s after being turned on)
+ * D-pad up / down       : flywheel speed +/- 50 RPM (starts at 3000, 0 to 4500)
  *
- * Red / Blue TeleOps only (turret aiming, like last season: field position from odometry, fixed CELL points):
- * A                     : turret auto-aim on / off (off = turret holds straight forward)
- * Back / Share          : field position reset: robot placed at FieldAim.RESET pose by hand
+ * GAMEPAD 2 (operator): ramp and corner reset
+ * Hold left bumper (L1) : ramp servo up (stays where it is when released)
+ * Hold right bumper (R1): ramp servo down
+ * Red / Blue TeleOps only (the turret always holds straight forward after START; no auto-aim):
+ * Hold B / ○ Circle     : corner reset (fixes drift), after holding CORNER_RESET_HOLD_S: robot squarely in either
+ *                         of the alliance's corners, back against the alliance wall, facing the other alliance.
+ *                         Picks the closer corner, also resets field-centric "forward". 1 rumble = AUDIENCE, 2 = FAR
  *
- * The robot must sit at FieldAim.START pose at INIT with the turret straight forward (Turret.START_DEG); odometry
- * then always drives the aim. With USE_LIMELIGHT the Limelight only fixes small drift whenever an UP CELL is in
+ * Start: right after this alliance's auto (within AutoHandoff.MAX_AGE_S), TeleOp starts from where the auto left the
+ * robot and its turret, so nothing has to be placed. Otherwise (practice without the auto) the robot must sit where
+ * the auto parks it (FieldPoses.autoEnd) with the turret straight forward (Turret.START_DEG). Odometry then
+ * always drives the aim.
+ * Field-centric "forward" is always away from the alliance's drivers (toward the other alliance), whichever way the
+ * robot faces at START. With USE_LIMELIGHT the Limelight only fixes small drift whenever an UP CELL is in
  * view. The turret
  * aims at the alliance's AUDIENCE CELL on the audience half of the field and its FAR CELL on the far half. It won't
  * move until the Turret measurements are filled in. Driving still uses the raw Pinpoint and is not affected.
@@ -83,12 +98,20 @@ public class DriveTeleOp extends OpMode {
 
     // ---------- Drive output ----------
 
-    // Compensates for mecanum strafing being weaker than driving forward: Pedro autotune measured
-    // 84.0 in/s top speed forward vs 71.1 in/s strafing (maxAchievable*Velocity in Constants).
-    private static final double STRAFE_MULTIPLIER = 84.02 / 71.07;
+    // Compensates for mecanum strafing being weaker than driving forward: Pedro autotune's top speed forward vs
+    // strafing (maxAchievable*Velocity), read from Constants so a re-tune updates it.
+    private static final double STRAFE_MULTIPLIER = Constants.foresightConfig.maxAchievableForwardVelocity.get()
+            / Constants.foresightConfig.maxAchievableStrafeVelocity.get();
 
-    // Highest power any drive motor is given (1.0 = full power).
-    private static final double MAX_POWER = 0.5;
+    // Highest power any drive motor is given (1.0 = full power); the defense TeleOps raise it (maxPower()).
+    private static final double MAX_POWER = 0.75;
+    // Instance values from here on depend on maxPower(), so each TeleOp gets the same tuned corrections at its own
+    // top speed. Set in the field initializers; maxPower() must only return a constant.
+    @SuppressWarnings("OverridableMethodCallDuringObjectConstruction")
+    private final double maxPower = maxPower();
+    // The hand-tuned correction values below were tuned with a 0.5 power cap. Scaling them by this keeps the same
+    // correction strength in real motor power at any cap.
+    private final double TUNED_AT = 0.5 / maxPower;
 
     // ---------- Intake ----------
 
@@ -97,23 +120,24 @@ public class DriveTeleOp extends OpMode {
 
     // ---------- Heading hold ----------
 
-    // Turn values below are before MAX_POWER scaling (actual motor power = value * MAX_POWER).
+    // Turn values below are before max-power scaling (actual motor power = value * maxPower).
     // Turn power per degree of error. Raise if the robot still rotates while driving, lower if it wobbles.
-    // Pedro autotune headingFeedback: 3.74 motor power per radian = 0.0653 per degree.
-    private static final double HEADING_KP       = 0.0653 / MAX_POWER;
+    // Pedro autotune headingFeedback (motor power per radian), read from Constants and turned into per degree.
+    private final double HEADING_KP       =
+            Math.toRadians(pedroGain(Constants.foresightConfig.headingFeedback.get())) / maxPower;
     // Turn power per deg/s of rotation, pushing against rotation the moment it starts (before error builds).
     // Raise if it overshoots/wobbles back and forth (e.g. as it stops); lower if it buzzes.
-    private static final double HEADING_KD       = 0.009;
+    private final double HEADING_KD       = 0.009 * TUNED_AT;
     // Extra turn power added whenever the error is outside the tolerance, to overcome wheel friction
     // so even a 1-2° error gets corrected instead of being too weak to move the robot.
-    private static final double HEADING_KS       = 0.06;
+    private final double HEADING_KS       = 0.06 * TUNED_AT;
     // Errors smaller than this (degrees) count as on target, so the robot doesn't buzz in place.
     private static final double HEADING_TOLERANCE = 0.5;
     // HEADING_KS fades in over this many degrees past the tolerance instead of kicking in all at once,
     // so small errors don't cause twitching.
     private static final double HEADING_KS_FADE = 1.5;
     // Most turn power heading hold may use to correct.
-    private static final double HEADING_MAX_TURN = 0.5;
+    private final double HEADING_MAX_TURN = 0.5 * TUNED_AT;
     // After the turn stick is released, the heading locks once the robot spins slower than this (deg/s),
     // so it locks where the robot actually stops instead of snapping back to where it was mid-turn.
     private static final double HEADING_LOCK_RATE = 15.0;
@@ -134,16 +158,18 @@ public class DriveTeleOp extends OpMode {
     // of rotation. Brakes a turn the moment you let go so heading hold locks quickly with nothing to undo,
     // and is the only rotation correction in No Heading Hold. Raise if it twists, lower if it shakes.
     // Before MAX_POWER scaling.
-    private static final double SPIN_DAMPING = 0.015;
+    private final double SPIN_DAMPING = 0.015 * TUNED_AT;
 
     // Line hold: while the left stick points one way, the robot is pulled back onto the straight line it
     // started on. Drive power per inch off the line, split into the robot's own forward and strafe directions
-    // since strafing needs more power. Pedro autotune small-error translational gains (secondary, < 2.5 in):
-    // 0.0705 motor power per inch forward, 0.100 per inch strafing. Lower both if it weaves.
-    private static final double LINE_KP_FORWARD = 0.0705 / MAX_POWER;
-    private static final double LINE_KP_STRAFE  = 0.1003 / MAX_POWER;
+    // since strafing needs more power. Pedro autotune small-error translational gains (secondary, < 2.5 in, motor
+    // power per inch), read from Constants. Lower both if it weaves.
+    private final double LINE_KP_FORWARD =
+            pedroGain(Constants.foresightConfig.forwardTranslational.get()) / maxPower;
+    private final double LINE_KP_STRAFE  =
+            pedroGain(Constants.foresightConfig.strafeTranslational.get()) / maxPower;
     // Most drive power line hold may use to correct, in each direction.
-    private static final double LINE_MAX_CORRECTION = 0.3;
+    private final double LINE_MAX_CORRECTION = 0.3 * TUNED_AT;
     // Line hold corrects where the robot will be this many seconds from now at its current sideways speed,
     // so it pushes back the moment a slide starts instead of waiting for the error to build up.
     // Raise if it still slides off before correcting, lower if it shakes side to side.
@@ -164,14 +190,21 @@ public class DriveTeleOp extends OpMode {
     private DcMotor frontLeft, frontRight, backLeft, backRight;
     private DcMotor intake;
     private Flywheels flywheels; // null without turret1 / turret2 in the config
+    private Ramp ramp;           // null without both ramp servos in the config
     private boolean lastFlywheelButton = false, lastRpmUp = false, lastRpmDown = false;
+    // Flywheels turn themselves off this long (s) after the button turns them on.
+    private static final double FLYWHEEL_AUTO_OFF_S = 7.0;
+    private final ElapsedTime flywheelsOnFor = new ElapsedTime();
     private GoBildaPinpointDriver pinpoint;
     private StorageCamera storageCamera;
     private FieldAim aim;            // field pose + turret angle; null unless an alliance is chosen (Red / Blue)
     private HiveTargeting targeting; // null without an alliance or with USE_LIMELIGHT off
     private Turret turret;           // null without an alliance or without a turret motor in the config
-    private boolean autoAim = true;
-    private boolean lastAimButton = false, lastPoseResetButton = false;
+    private String startFrom = ""; // shown during INIT
+    // B / ○ Circle must be held this long (s) for a corner reset, so a bump can't move the field position.
+    private static final double CORNER_RESET_HOLD_S = 0.5;
+    private final ElapsedTime resetHeld = new ElapsedTime();
+    private boolean resetWasDown = false, cornerResetDone = false;
 
     // Pinpoint heading (deg) that counts as field "forward"; set at start and by the reset button.
     private double headingOffset = 0.0;
@@ -210,14 +243,32 @@ public class DriveTeleOp extends OpMode {
         intake = hardwareMap.get(DcMotor.class, INTAKE_NAME);
         intake.setDirection(DcMotorSimple.Direction.FORWARD);
         intake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        storageCamera = new StorageCamera(hardwareMap); // fine without the webcam: never "full" then
 
-        storageCamera = new StorageCamera(hardwareMap);
-        if (Flywheels.isConfigured(hardwareMap)) flywheels = new Flywheels(hardwareMap);
+        // Defense TeleOps don't set up or use the shooter, ramp, turret or Limelight.
+        if (!defense()) {
+            if (Flywheels.isConfigured(hardwareMap)) flywheels = new Flywheels(hardwareMap);
+            if (Ramp.isConfigured(hardwareMap)) ramp = new Ramp(hardwareMap);
+        }
 
         if (targetAlliance() != null) {
+            // Field pose: also what makes field-centric "forward" point away from the drivers.
             aim = new FieldAim(targetAlliance());
-            if (hardwareMap.tryGet(DcMotor.class, Turret.NAME) != null) turret = new Turret(hardwareMap);
-            if (USE_LIMELIGHT) {
+            if (!defense() && hardwareMap.tryGet(DcMotor.class, Turret.NAME) != null) turret = new Turret(hardwareMap);
+            // Right after this alliance's auto: carry on from where it left the robot and turret. The Pinpoint is
+            // reset below, so odometry 0 = this pose.
+            // Otherwise the robot sits where the auto parks it, turret forward.
+            AutoHandoff.Saved fromAuto = AutoHandoff.take(targetAlliance());
+            if (fromAuto != null) {
+                aim.setStartPose(fromAuto.x, fromAuto.y, fromAuto.headingDeg, 0, 0, 0);
+                if (turret != null) turret.setCurrentAngle(fromAuto.turretDeg);
+                startFrom = String.format(Locale.US, "FROM AUTO (%.1f s ago), turret %.0f°", fromAuto.ageS(), fromAuto.turretDeg);
+            } else {
+                double[] zone = FieldPoses.autoEnd(targetAlliance(), autoDriveIn());
+                aim.setStartPose(zone[0], zone[1], zone[2], 0, 0, 0);
+                startFrom = "NO AUTO: robot must be where the auto parks, turret forward";
+            }
+            if (USE_LIMELIGHT && !defense()) {
                 targeting = new HiveTargeting(hardwareMap);
                 targeting.setAlliance(targetAlliance());
                 // The Limelight rides on the turret. Its picture is a moment old, so relocalize asks for a still robot.
@@ -248,20 +299,34 @@ public class DriveTeleOp extends OpMode {
     @Override
     public void init_loop() {
         pinpoint.update();
-        if (aim != null) updateAim(false);
+        if (aim != null) {
+            telemetry.addData("Start", "%s  (%.1f, %.1f in, %.0f°)", startFrom, aim.getX(), aim.getY(),
+                    aim.getHeadingDeg());
+            updateAim(false);
+        }
         telemetry.addData("Pinpoint", pinpoint.getDeviceStatus());
-        telemetry.addData("Status", "Ready - point robot away from driver before start");
+        telemetry.addData("Status", aim != null ? "Ready - check the Start line above"
+                : "Ready - point robot away from driver before start");
         telemetry.update();
     }
 
     @Override
     public void start() {
-        targetHeading = 0.0;
-        headingLocked = true;
-        headingIntegral = 0.0;
         loopTimer.reset();
         pinpoint.update();
-        headingOffset = pinpoint.getHeading(AngleUnit.DEGREES);
+        double pinpointDeg = pinpoint.getHeading(AngleUnit.DEGREES);
+        // Red / Blue: the field pose is known, so "forward" is away from the drivers whichever way the robot faces
+        // (it may start where the auto parked it). Otherwise: the way the robot faces now.
+        headingOffset = aim != null ? pinpointDeg - (aim.getHeadingDeg() - driversForwardDeg()) : pinpointDeg;
+        targetHeading = AngleUnit.normalizeDegrees(pinpointDeg - headingOffset); // hold the heading it has
+        headingLocked = true;
+        headingIntegral = 0.0;
+    }
+
+    /** Field heading (deg) of "forward" for the drivers: away from their alliance wall, toward the other alliance. */
+    private double driversForwardDeg() {
+        double[] corner = FieldAim.startPose(targetAlliance(), Cell.Side.AUDIENCE);
+        return corner[2];
     }
 
     @Override
@@ -424,7 +489,7 @@ public class DriveTeleOp extends OpMode {
 
         // Scale down so no wheel exceeds full power while keeping the motion ratio.
         double denominator = Math.max(Math.abs(robotForward) + Math.abs(robotStrafe) + Math.abs(turn), 1.0);
-        double k = MAX_POWER / denominator;
+        double k = maxPower / denominator;
         double fl = (robotForward + robotStrafe + turn) * k;
         double bl = (robotForward - robotStrafe + turn) * k;
         double fr = (robotForward - robotStrafe - turn) * k;
@@ -438,12 +503,23 @@ public class DriveTeleOp extends OpMode {
         telemetry.addData("Intake", (intakePower > 0 ? "FORWARD" : intakePower < 0 ? "BACKWARD" : "off")
                 + (intakeLocked ? "  (LOCKED: storage full)" : ""));
         telemetry.addData("Storage", "%d in view  (camera %s)", storageCamera.getCount(), storageCamera.getStatus());
-        updateFlywheels();
+        if (defense()) {
+            telemetry.addLine("DEFENSE: driving and intake only");
+        } else {
+            updateFlywheels();
+            if (ramp != null) {
+                ramp.update(gamepad2.left_bumper, gamepad2.right_bumper, dt);
+                telemetry.addData("Ramp", ramp.isCommanded()
+                        ? String.format(Locale.US, "%.2f  (L1 up / R1 down)", ramp.getPosition()) : "not moved yet (L1 up / R1 down)");
+            } else {
+                telemetry.addData("Ramp", "no servos \"%s\" / \"%s\" in config", Ramp.NAME_1, Ramp.NAME_2);
+            }
+        }
         if (aim != null) updateAim(true);
         telemetry.addData("Heading", "%.1f°  (%.0f°/s)", heading, yawRate);
-        telemetry.addData("Heading Hold", !headingHoldEnabled() ? "DISABLED" : headingLocked ? String.format("ON (target %.1f°)", targetHeading) : "off");
+        telemetry.addData("Heading Hold", !headingHoldEnabled() ? "DISABLED" : headingLocked ? String.format(Locale.US, "ON (target %.1f°)", targetHeading) : "off");
         telemetry.addData("Odometry X / Y", "%.1f  %.1f in  (%s)", x, y, pinpoint.getDeviceStatus());
-        telemetry.addData("Line Hold", lineLocked ? String.format("ON (%.2f in off line)", offLine) : "off");
+        telemetry.addData("Line Hold", lineLocked ? String.format(Locale.US, "ON (%.2f in off line)", offLine) : "off");
         telemetry.addData("FL / FR", "%.2f  %.2f", fl, fr);
         telemetry.addData("BL / BR", "%.2f  %.2f", bl, br);
         telemetry.update();
@@ -471,16 +547,27 @@ public class DriveTeleOp extends OpMode {
         double odoX = pinpoint.getPosX(DistanceUnit.INCH), odoY = pinpoint.getPosY(DistanceUnit.INCH);
         double odoHeading = pinpoint.getHeading(AngleUnit.RADIANS);
 
-        boolean aimButton = gamepad1.a;
-        if (aimButton && !lastAimButton) autoAim = !autoAim;
-        lastAimButton = aimButton;
 
-        boolean poseResetButton = gamepad1.back;
-        if (poseResetButton && !lastPoseResetButton) {
-            aim.resetPose(odoX, odoY, odoHeading);
-            gamepad1.rumbleBlips(2);
+        // Corner reset: only after B (○ Circle on PS) is held CORNER_RESET_HOLD_S, once per hold.
+        boolean resetDown = gamepad2.b && !defense();
+        if (resetDown && !resetWasDown) {
+            resetHeld.reset();
+            cornerResetDone = false;
         }
-        lastPoseResetButton = poseResetButton;
+        resetWasDown = resetDown;
+        if (resetDown && !cornerResetDone && resetHeld.seconds() >= CORNER_RESET_HOLD_S) {
+            cornerResetDone = true;
+            Cell.Side corner = aim.resetToNearestCorner(odoX, odoY, odoHeading);
+            if (started) {
+                // Facing the other alliance in the corner = facing away from the drivers: field-centric forward.
+                headingOffset = pinpoint.getHeading(AngleUnit.DEGREES);
+                targetHeading = 0.0;
+                headingIntegral = 0.0;
+                lineLocked = false;
+            }
+            gamepad2.rumbleBlips(corner == Cell.Side.FAR ? 2 : 1);
+        }
+        if (resetDown && !cornerResetDone) telemetry.addLine("Corner reset: keep holding Circle...");
 
         // Pose (and turret angle) first, so the tracker can look up the turret angle for each picture.
         aim.update(System.currentTimeMillis(), odoX, odoY, odoHeading, turret == null ? 0.0 : turret.getAngleRad());
@@ -492,37 +579,43 @@ public class DriveTeleOp extends OpMode {
             targeting.setCell(aim.getCell());
             targeting.update();
             target = targeting.getTarget();
-            aim.correct(targeting.getTracker().getLastEstimates());
+            aim.correct(targeting.getVision().getTags());
         }
-        if (turret != null && started) turret.aimAt(autoAim ? aim.getTurretDeg() : Turret.START_DEG);
+        // No auto-aim: after START the turret always holds straight forward (it floats during INIT).
+        if (turret != null && started) turret.home();
 
-        String turretState = turret == null ? "no motor \"" + Turret.NAME + "\" in config"
-                : !Turret.isConfigured() ? "not measured, won't move"
-                : !autoAim ? "auto-aim OFF (A), forward"
-                : !started ? "aims after START"
-                : String.format("%.1f° → %.1f°%s%s", turret.getAngleDeg(), turret.getTargetDeg(),
-                        turret.isOnTarget() ? "  on target" : "", turret.isTargetClipped() ? "  OUT OF RANGE" : "");
+        String turretState = defense() ? "not used (defense)"
+                : turret == null ? "no motor \"" + Turret.NAME + "\" in config"
+                : !started ? "holds forward after START"
+                : String.format(Locale.US, "holding forward: %+.1f° off (%d ticks)%s", turret.getAngleDeg() - Turret.START_DEG,
+                        turret.getTicks(), turret.isOnTarget() ? "" : "  PUSHED OFF, correcting");
         telemetry.addData("Turret", turretState);
         // Raw encoder count, for measuring Turret.TICKS_PER_DEG and the limits by turning the turret by hand.
         if (turret != null) telemetry.addData("Turret ticks", turret.getTicks());
         telemetry.addData("Aim", "%s  %.1f°  %.0f in", aim.getCell(), aim.getTurretDeg(), aim.getDistanceIn());
         telemetry.addData("Field pose", "%.1f, %.1f in  %.1f°", aim.getX(), aim.getY(), aim.getHeadingDeg());
-        if (targeting != null) {
-            if (!CameraMount.MEASURED) telemetry.addLine("!! CameraMount not measured: Limelight drift fix is off !!");
+        if (targeting != null && target != null) {
+            if (!CameraMount.MEASURED) telemetry.addLine("!! CameraMount not measured: Limelight aim fix is off !!");
             telemetry.addData("Limelight", "%s, %d tags, target %s %s", targeting.getVision().getStatus(),
                     targeting.getVision().getTags().size(), target.status, target.cell == null ? "" : target.cell);
-            telemetry.addData("Drift fix", "%s  (used %d, ignored %d)", aim.getLastNote(), aim.getAccepted(),
+            telemetry.addData("Limelight aim fix", "%s  (used %d, ignored %d)", aim.getLastNote(), aim.getAccepted(),
                     aim.getRejected());
+            telemetry.addData("Aim correction", "%+.1f, %+.1f in", aim.getOffsetX(), aim.getOffsetY());
         }
     }
 
-    /** Y toggles the flywheels, D-pad up / down changes their speed. Adds its own telemetry line. */
+    /** Gamepad 1: Y toggles the flywheels, D-pad up / down changes their speed. Adds its own telemetry line. */
     private void updateFlywheels() {
         if (flywheels == null) {
             telemetry.addData("Flywheels", "no \"%s\" / \"%s\" in config", Flywheels.NAME_1, Flywheels.NAME_2);
             return;
         }
-        if (gamepad1.y && !lastFlywheelButton) flywheels.setOn(!flywheels.isOn());
+        if (gamepad1.y && !lastFlywheelButton) {
+            flywheels.setOn(!flywheels.isOn());
+            flywheelsOnFor.reset();
+        }
+        // Turned on by the button: off again by itself after FLYWHEEL_AUTO_OFF_S.
+        if (flywheels.isOn() && flywheelsOnFor.seconds() > FLYWHEEL_AUTO_OFF_S) flywheels.setOn(false);
         if (gamepad1.dpad_up && !lastRpmUp) flywheels.setTargetRpm(flywheels.getTargetRpm() + Flywheels.RPM_STEP);
         if (gamepad1.dpad_down && !lastRpmDown) flywheels.setTargetRpm(flywheels.getTargetRpm() - Flywheels.RPM_STEP);
         lastFlywheelButton = gamepad1.y;
@@ -530,10 +623,11 @@ public class DriveTeleOp extends OpMode {
         lastRpmDown = gamepad1.dpad_down;
         flywheels.update();
 
-        telemetry.addData("Flywheels", "%s  target %.0f RPM  |  1: %.0f  2: %.0f  power %.0f%%%s",
-                flywheels.isOn() ? "ON" : "off (Y)", flywheels.getTargetRpm(), flywheels.getRpm1(),
-                flywheels.getRpm2(), flywheels.getPower() * 100,
-                flywheels.isKicking() ? "  KICK" : flywheels.isAtSpeed() ? "  READY" : "");
+        telemetry.addData("Flywheels", "%s  target %.0f RPM  |  1: %.0f  2: %.0f  power %.0f%% (I %+.0f%%)%s",
+                flywheels.isOn() ? String.format(Locale.US, "ON (off in %.0f s)",
+                        Math.max(0.0, FLYWHEEL_AUTO_OFF_S - flywheelsOnFor.seconds())) : "off (Y)", flywheels.getTargetRpm(), flywheels.getRpm1(),
+                flywheels.getRpm2(), flywheels.getPower() * 100, flywheels.getIntegral() * 100,
+                flywheels.isAtSpeed() ? "  READY" : "");
         telemetry.addData("Battery", "%.2f V  (shooter tuned at %.2f V)", flywheels.getBatteryVoltage(),
                 Flywheels.TUNED_VOLTAGE);
     }
@@ -544,6 +638,27 @@ public class DriveTeleOp extends OpMode {
      */
     protected Cell.Alliance targetAlliance() {
         return null;
+    }
+
+    /**
+     * True: defense bot, only driving (left stick, right stick, R3) and the intake (L2 / R2); no shooter, ramp,
+     * turret, Limelight or corner reset.
+     */
+    protected boolean defense() {
+        return false;
+    }
+
+    /** Highest drive motor power. The defense TeleOps return more. Must be a constant (used during construction). */
+    protected double maxPower() {
+        return MAX_POWER;
+    }
+
+    /**
+     * How far the auto before this TeleOp drives (in); used for the start spot only when there's no auto handoff.
+     * The defense TeleOps follow the defense autos, which drive further.
+     */
+    protected double autoDriveIn() {
+        return FieldPoses.DRIVE_IN;
     }
 
     /** Whether heading hold corrects unwanted rotation. {@link DriveTeleOpNoHeading} turns it off. */
@@ -557,6 +672,14 @@ public class DriveTeleOp extends OpMode {
      */
     protected boolean fieldCentric() {
         return true;
+    }
+
+    /**
+     * Gain of a Pedro proportional controller from Constants: its output for an error of 1 (a piecewise one gives its
+     * small-error gain, since 1 is below its switch point).
+     */
+    private static double pedroGain(Controller controller) {
+        return controller.calculate(0.0, 1.0);
     }
 
     /**

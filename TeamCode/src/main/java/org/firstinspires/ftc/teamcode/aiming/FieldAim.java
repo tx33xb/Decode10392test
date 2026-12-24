@@ -2,14 +2,13 @@ package org.firstinspires.ftc.teamcode.aiming;
 
 import org.firstinspires.ftc.teamcode.vision.CameraMount;
 import org.firstinspires.ftc.teamcode.vision.Cell;
-import org.firstinspires.ftc.teamcode.vision.TargetSolver;
+import org.firstinspires.ftc.teamcode.vision.HiveTag;
+import org.firstinspires.ftc.teamcode.vision.TagObservation;
 import org.firstinspires.ftc.teamcode.vision.Vec3;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.EnumMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
 
 /**
  * Field-position aiming, like last season's TeleOp: the robot's field pose comes from odometry, each CELL opening
@@ -23,9 +22,12 @@ import java.util.Map;
  * Field frame (Pedro style, inches): seen from the audience, origin at the front-left corner (red alliance wall /
  * audience wall), +x to the right (toward blue), +y away from the audience, heading 0 = +x, counter-clockwise +.
  *
- * The robot starts at the START pose and odometry always drives the aim. The Limelight ({@link #correct}) only fixes
- * small drift: every sighting of an UP CELL (either HIVE) pulls a share of the difference out; a big disagreement is
- * ignored as a bad read. Heading always comes from the Pinpoint and is never changed by the Limelight.
+ * Odometry always drives the aim (every loop, also with no tags in view). The Limelight only helps
+ * ({@link #correct}): when it sees the aimed-at CELL's tags, the direction it sees them in is compared with the
+ * direction odometry says the CELL is in, and the aim point is moved a share of the difference toward what the
+ * camera sees. That correction stays when the tags leave the picture, so it fixes a start pose that was a little off,
+ * odometry drift and small errors in the CELL positions alike. It uses only the tags' image angles (tx / ty), not the
+ * Limelight's 3D tag poses. Heading always comes from the Pinpoint.
  */
 public class FieldAim {
 
@@ -51,29 +53,23 @@ public class FieldAim {
     // ---------- Pose ----------
 
     /**
-     * Field pose at INIT (x, y in, heading deg). An auto can write its last pose here so TeleOp continues from it,
-     * like last year's AutoToTeleTransfer. Default: back against the middle of the audience wall, facing the far side.
+     * Corner poses for RED (robot center, in; heading deg): in a corner, back against the red wall, facing blue
+     * (away from the red drivers). BLUE is mirrored (x = 144 - x, heading 180 - heading). Used by the corner reset
+     * ({@link #resetToNearestCorner}).
      */
-    public static double START_X = 72.0, START_Y = 9.0, START_HEADING_DEG = 90.0;
-    /** Pose set by the reset button: robot placed here by hand (same default as the start). */
-    public static double RESET_X = 72.0, RESET_Y = 9.0, RESET_HEADING_DEG = 90.0;
+    public static double START_X = 9.0, START_AUDIENCE_Y = 9.0, START_FAR_Y = 135.0, START_HEADING_DEG = 0.0;
 
-    // ---------- Limelight: drift fix ----------
+    // ---------- Limelight correction ----------
 
-    /** Share of the measured drift removed per frame. Larger = faster fix, but more jitter from noisy reads. */
-    public static double CORRECTION_GAIN = 0.1;
-    public static double CORRECT_MAX_RANGE_IN = 140.0;
-    /** Moving faster than this blurs the picture and makes the time match less exact. */
-    public static double CORRECT_MAX_SPEED_IN_S = 40.0;
-    public static double CORRECT_MAX_TURN_DEG_S = 90.0;
-    public static double CORRECT_MAX_TURRET_DEG_S = 90.0;
-    /** A sighting that disagrees by more than this (in) is treated as a bad read and ignored. */
-    public static double MAX_DRIFT_IN = 18.0;
-
-    /** Only use a CELL whose opening is within this (in) of the up height: a tipped-down CELL is much lower. */
-    public static double UP_HEIGHT_TOL_IN = 8.0;
-    /** One CELL's tags must agree within this (in) to be used. */
-    public static double CLUSTER_AGREEMENT_IN = 4.0;
+    /** Share of the seen aim error removed per picture. Larger = locks on faster, but more jitter. */
+    public static double CORRECTION_GAIN = 0.15;
+    /** A picture whose direction disagrees with odometry by more than this (deg) is ignored as a bad read. */
+    public static double MAX_BEARING_ERROR_DEG = 35.0;
+    /** The correction never moves the aim point further than this (in) from the CELL position above. */
+    public static double MAX_OFFSET_IN = 36.0;
+    /** Pictures taken while moving faster than this are skipped: the time match gets less exact. */
+    public static double CORRECT_MAX_TURN_DEG_S = 150.0;
+    public static double CORRECT_MAX_TURRET_DEG_S = 150.0;
     /** Odometry history kept to match each picture to the moment it was taken (ms). */
     public static long HISTORY_MS = 1000;
 
@@ -82,6 +78,7 @@ public class FieldAim {
     // field pose = origin + rotate(originHeading) * odometry pose (odometry = Pinpoint, zeroed at INIT)
     private double originX, originY, originHeading;
     private double x, y, heading; // current field pose (in, rad)
+    private double offsetX, offsetY; // Limelight correction of the aim point (field, in)
 
     private Cell cell;            // CELL being aimed at
     private double turretDeg, distanceIn;
@@ -103,12 +100,27 @@ public class FieldAim {
     private final ArrayDeque<Sample> history = new ArrayDeque<>();
     private long lastCaptureMs = Long.MIN_VALUE;
     private int accepted = 0, rejected = 0;
-    private String lastNote = "";
+    private String lastNote = "no tags yet";
 
     public FieldAim(Cell.Alliance alliance) {
         this.alliance = alliance;
-        setPose(START_X, START_Y, Math.toRadians(START_HEADING_DEG), 0, 0, 0);
-        cell = cellFor(START_Y < SPLIT_Y ? Cell.Side.AUDIENCE : Cell.Side.FAR);
+        resetTo(Cell.Side.AUDIENCE, 0, 0, 0);
+    }
+
+    /** Start corner field pose {x, y, heading deg} for an alliance (RED as set above, BLUE mirrored). */
+    public static double[] startPose(Cell.Alliance alliance, Cell.Side corner) {
+        double y = corner == Cell.Side.AUDIENCE ? START_AUDIENCE_Y : START_FAR_Y;
+        return alliance == Cell.Alliance.RED ? new double[]{START_X, y, START_HEADING_DEG}
+                : new double[]{144.0 - START_X, y, 180.0 - START_HEADING_DEG};
+    }
+
+    /**
+     * The robot sits at this field pose (in, deg), e.g. where the auto left it. Pass the current odometry pose. Also
+     * clears the Limelight correction. The corner reset still works afterward.
+     */
+    public void setStartPose(double fieldX, double fieldY, double headingDeg,
+                             double odoX, double odoY, double odoHeading) {
+        placeAt(fieldX, fieldY, headingDeg, odoX, odoY, odoHeading);
     }
 
     /**
@@ -117,22 +129,22 @@ public class FieldAim {
      */
     public void update(long nowMs, double odoX, double odoY, double odoHeading, double turretRad) {
         history.addLast(new Sample(nowMs, odoX, odoY, odoHeading, turretRad));
-        while (history.size() > 2 && history.peekFirst().ms < nowMs - HISTORY_MS) history.removeFirst();
+        while (history.size() > 2 && history.getFirst().ms < nowMs - HISTORY_MS) history.removeFirst();
         update(odoX, odoY, odoHeading);
     }
 
     private void update(double odoX, double odoY, double odoHeading) {
-        double c = Math.cos(originHeading), s = Math.sin(originHeading);
-        x = originX + odoX * c - odoY * s;
-        y = originY + odoX * s + odoY * c;
-        heading = originHeading + odoHeading;
+        double[] f = toField(odoX, odoY, odoHeading);
+        x = f[0];
+        y = f[1];
+        heading = f[2];
 
         if (cell.side == Cell.Side.AUDIENCE && y > SPLIT_Y + SPLIT_HYSTERESIS_IN) cell = cellFor(Cell.Side.FAR);
         else if (cell.side == Cell.Side.FAR && y < SPLIT_Y - SPLIT_HYSTERESIS_IN) cell = cellFor(Cell.Side.AUDIENCE);
 
         // Aim point in the robot frame (x forward, y left), then from the turret's axis.
-        Vec3 aim = aimPoint(cell);
-        double dx = aim.x - x, dy = aim.y - y;
+        double[] a = correctedAim();
+        double dx = a[0] - x, dy = a[1] - y;
         double ch = Math.cos(heading), sh = Math.sin(heading);
         double fx = dx * ch + dy * sh - CameraMount.TURRET_PIVOT_FORWARD_IN;
         double fy = -dx * sh + dy * ch - CameraMount.TURRET_PIVOT_LEFT_IN;
@@ -140,22 +152,77 @@ public class FieldAim {
         distanceIn = Math.hypot(fx, fy);
     }
 
-    /** Field pose reset: the robot has been placed at the RESET pose. Pass the current odometry pose. */
-    public void resetPose(double odoX, double odoY, double odoHeading) {
-        setPose(RESET_X, RESET_Y, Math.toRadians(RESET_HEADING_DEG), odoX, odoY, odoHeading);
+    /** Odometry pose to field pose {x, y, heading}. */
+    private double[] toField(double odoX, double odoY, double odoHeading) {
+        double c = Math.cos(originHeading), s = Math.sin(originHeading);
+        return new double[]{originX + odoX * c - odoY * s, originY + odoX * s + odoY * c, originHeading + odoHeading};
+    }
+
+    /** Aimed-at CELL's opening with the Limelight correction, field {x, y}. */
+    private double[] correctedAim() {
+        Vec3 a = aimPoint(cell);
+        return new double[]{a.x + offsetX, a.y + offsetY};
+    }
+
+    /**
+     * Use the field pose as the odometry pose (no offset), for code that already tracks the field pose itself, like a
+     * Pedro auto: then pass the follower's pose to {@link #update}.
+     */
+    public void useFieldPoseAsOdometry() {
+        originX = originY = originHeading = 0.0;
+    }
+
+    /**
+     * Corner reset, to clear drift: the robot sits squarely in one of its alliance's two corners (back against the
+     * alliance wall, side against the end wall, facing the other alliance). The corner is the closer one by the
+     * current field pose (audience half or far half), so drift up to ~60 in still picks the right one. Pass the
+     * current odometry pose. Clears the Limelight correction too. Returns the corner used.
+     */
+    public Cell.Side resetToNearestCorner(double odoX, double odoY, double odoHeading) {
+        Cell.Side corner = y < SPLIT_Y ? Cell.Side.AUDIENCE : Cell.Side.FAR;
+        resetTo(corner, odoX, odoY, odoHeading);
+        return corner;
+    }
+
+    private void resetTo(Cell.Side corner, double odoX, double odoY, double odoHeading) {
+        double[] p = startPose(alliance, corner);
+        placeAt(p[0], p[1], p[2], odoX, odoY, odoHeading);
+    }
+
+    private void placeAt(double fieldX, double fieldY, double headingDeg,
+                         double odoX, double odoY, double odoHeading) {
+        setPose(fieldX, fieldY, Math.toRadians(headingDeg), odoX, odoY, odoHeading);
+        cell = cellFor(fieldY < SPLIT_Y ? Cell.Side.AUDIENCE : Cell.Side.FAR);
+        offsetX = offsetY = 0.0;
         update(odoX, odoY, odoHeading);
     }
 
     /**
-     * Limelight drift fix. Pass the tracker's per-tag estimates ({@code TargetTracker.getLastEstimates()}) every
-     * loop. Every UP CELL in view (either HIVE) is a landmark; each look removes {@link #CORRECTION_GAIN} of the
-     * drift. Needs a measured camera mount.
+     * Limelight help. Pass the tags of the latest picture ({@code LimelightVision.getTags()}) every loop; each picture
+     * is used once. Only the aimed-at CELL's tags count. Their mean direction (from tx / ty, the camera's tilt and
+     * where the camera sat when the picture was taken) is compared with the direction odometry gives for the CELL;
+     * the aim point moves {@link #CORRECTION_GAIN} of the way toward the seen direction, at the same distance.
      */
-    public void correct(List<TargetSolver.OpeningEstimate> estimates) {
-        if (estimates.isEmpty()) return;
-        long captureMs = estimates.get(0).captureMs;
+    public void correct(List<TagObservation> tags) {
+        if (tags.isEmpty()) return;
+        long captureMs = tags.get(0).captureMs;
         if (captureMs == lastCaptureMs) return; // same picture as last loop
         lastCaptureMs = captureMs;
+
+        double sumSin = 0, sumCos = 0;
+        int n = 0;
+        for (TagObservation t : tags) {
+            HiveTag tag = HiveTag.fromId(t.id);
+            if (tag == null || tag.cell != cell) continue;
+            double b = bearingFromImage(t.txDeg, t.tyDeg);
+            sumSin += Math.sin(b);
+            sumCos += Math.cos(b);
+            n++;
+        }
+        if (n == 0) {
+            lastNote = "no " + cell + " tags in view";
+            return;
+        }
         if (!CameraMount.MEASURED) {
             lastNote = "camera mount not measured, not used";
             return;
@@ -166,65 +233,66 @@ public class FieldAim {
             return;
         }
         double[] motion = motionAt(captureMs);
-        double speed = motion[0], turnDegS = motion[1], turretDegS = motion[2];
-
-        // Field pose when the picture was taken (with the origin as it is now; it changes slowly).
-        double c = Math.cos(originHeading), s = Math.sin(originHeading);
-        double thenX = originX + then.x * c - then.y * s;
-        double thenY = originY + then.x * s + then.y * c;
-        double thenHeading = originHeading + then.heading;
-        double ch = Math.cos(thenHeading), sh = Math.sin(thenHeading);
-
-        Map<Cell, List<TargetSolver.OpeningEstimate>> byCell = new EnumMap<>(Cell.class);
-        for (TargetSolver.OpeningEstimate e : estimates) {
-            List<TargetSolver.OpeningEstimate> list = byCell.get(e.tag.cell);
-            if (list == null) byCell.put(e.tag.cell, list = new ArrayList<>());
-            list.add(e);
+        if (motion[1] > CORRECT_MAX_TURN_DEG_S || motion[2] > CORRECT_MAX_TURRET_DEG_S) {
+            lastNote = "turning too fast, skipped";
+            return;
         }
 
-        for (Map.Entry<Cell, List<TargetSolver.OpeningEstimate>> entry : byCell.entrySet()) {
-            Cell seenCell = entry.getKey();
-            List<TargetSolver.OpeningEstimate> list = entry.getValue();
-            Vec3 robotPoint = mean(list);
-            if (spread(list, robotPoint) > CLUSTER_AGREEMENT_IN) {
-                lastNote = seenCell + ": tags disagree";
-                continue;
-            }
-            Vec3 known = aimPoint(seenCell);
-            if (Math.abs(robotPoint.z - known.z) > UP_HEIGHT_TOL_IN) {
-                lastNote = String.format("%s tipped down (opening %.0f in up), not used", seenCell, robotPoint.z);
-                continue;
-            }
-            double range = Math.hypot(robotPoint.x, robotPoint.y);
-            // Where the picture puts the CELL on the field; the robot is off by (known - seen).
-            double dx = known.x - (thenX + robotPoint.x * ch - robotPoint.y * sh);
-            double dy = known.y - (thenY + robotPoint.x * sh + robotPoint.y * ch);
+        // Camera on the field when the picture was taken: it swings with the turret around the turret's axis.
+        double[] pose = toField(then.x, then.y, then.heading);
+        double turretH = pose[2] + then.turret;
+        double pivotX = pose[0] + CameraMount.TURRET_PIVOT_FORWARD_IN * Math.cos(pose[2])
+                - CameraMount.TURRET_PIVOT_LEFT_IN * Math.sin(pose[2]);
+        double pivotY = pose[1] + CameraMount.TURRET_PIVOT_FORWARD_IN * Math.sin(pose[2])
+                + CameraMount.TURRET_PIVOT_LEFT_IN * Math.cos(pose[2]);
+        double camF = CameraMount.FORWARD_IN - CameraMount.TURRET_PIVOT_FORWARD_IN;
+        double camL = CameraMount.LEFT_IN - CameraMount.TURRET_PIVOT_LEFT_IN;
+        double camX = pivotX + camF * Math.cos(turretH) - camL * Math.sin(turretH);
+        double camY = pivotY + camF * Math.sin(turretH) + camL * Math.cos(turretH);
 
-            if (range > CORRECT_MAX_RANGE_IN || speed > CORRECT_MAX_SPEED_IN_S || turnDegS > CORRECT_MAX_TURN_DEG_S
-                    || turretDegS > CORRECT_MAX_TURRET_DEG_S) {
-                lastNote = "moving / too far, not correcting";
-                continue;
-            }
-            double drift = Math.hypot(dx, dy);
-            if (drift > MAX_DRIFT_IN) {
-                rejected++;
-                lastNote = String.format("%s: %.1f in off, ignored as a bad read", seenCell, drift);
-                continue;
-            }
-            originX += CORRECTION_GAIN * dx;
-            originY += CORRECTION_GAIN * dy;
-            accepted++;
-            lastNote = String.format("%s: %.1f in drift", seenCell, drift);
+        double[] a = correctedAim();
+        double seenDir = turretH + Math.toRadians(CameraMount.YAW_LEFT_DEG) + Math.atan2(sumSin, sumCos);
+        double expectedDir = Math.atan2(a[1] - camY, a[0] - camX);
+        double errorDeg = Math.toDegrees(wrap(seenDir - expectedDir));
+        if (Math.abs(errorDeg) > MAX_BEARING_ERROR_DEG) {
+            rejected++;
+            lastNote = String.format(Locale.US, "%s seen %.0f° off, ignored as a bad read", cell, errorDeg);
+            return;
         }
-        Sample now = history.peekLast();
+
+        // Where the CELL would be along the seen direction, at the distance odometry gives; move toward it.
+        double d = Math.hypot(a[0] - camX, a[1] - camY);
+        double seenX = camX + d * Math.cos(seenDir), seenY = camY + d * Math.sin(seenDir);
+        offsetX += CORRECTION_GAIN * (seenX - a[0]);
+        offsetY += CORRECTION_GAIN * (seenY - a[1]);
+        double len = Math.hypot(offsetX, offsetY);
+        if (len > MAX_OFFSET_IN) {
+            offsetX *= MAX_OFFSET_IN / len;
+            offsetY *= MAX_OFFSET_IN / len;
+        }
+        accepted++;
+        lastNote = String.format(Locale.US, "%s %d tags, %+.1f° off", cell, n, errorDeg);
+
+        Sample now = history.getLast();
         update(now.x, now.y, now.heading);
+    }
+
+    /**
+     * Horizontal direction (rad, + = left of the camera's heading) of a point the Limelight sees at tx / ty (deg,
+     * tx + = right, ty + = up), allowing for the camera's upward tilt: with the camera pitched up, tx alone isn't the
+     * horizontal angle.
+     */
+    public static double bearingFromImage(double txDeg, double tyDeg) {
+        double p = Math.toRadians(CameraMount.PITCH_UP_DEG);
+        double forward = Math.cos(p) - Math.tan(Math.toRadians(tyDeg)) * Math.sin(p);
+        return Math.atan2(-Math.tan(Math.toRadians(txDeg)), forward);
     }
 
     /** Turret angle (rad) at a wall-clock ms, from history; for {@code TargetTracker.setTurretAngleSource}. */
     public double turretAngleAt(long ms) {
         Sample sample = sampleAt(ms);
         if (sample != null) return sample.turret;
-        return history.isEmpty() ? 0.0 : history.peekLast().turret;
+        return history.isEmpty() ? 0.0 : history.getLast().turret;
     }
 
     /** Odometry interpolated to a wall-clock ms, or null if outside the history. */
@@ -250,8 +318,8 @@ public class FieldAim {
             if (s.ms <= ms - 50) a = s;
             if (b == null && s.ms >= ms + 50) b = s;
         }
-        if (a == null) a = history.peekFirst();
-        if (b == null) b = history.peekLast();
+        if (a == null) a = history.getFirst();
+        if (b == null) b = history.getLast();
         double dt = (b.ms - a.ms) / 1000.0;
         if (dt <= 0) return new double[]{0, 0, 0};
         return new double[]{
@@ -266,22 +334,6 @@ public class FieldAim {
 
     private static double wrap(double rad) {
         return Math.atan2(Math.sin(rad), Math.cos(rad));
-    }
-
-    private static Vec3 mean(List<TargetSolver.OpeningEstimate> list) {
-        double x = 0, y = 0, z = 0;
-        for (TargetSolver.OpeningEstimate e : list) {
-            x += e.aimPointRobot.x;
-            y += e.aimPointRobot.y;
-            z += e.aimPointRobot.z;
-        }
-        return new Vec3(x / list.size(), y / list.size(), z / list.size());
-    }
-
-    private static double spread(List<TargetSolver.OpeningEstimate> list, Vec3 mean) {
-        double max = 0;
-        for (TargetSolver.OpeningEstimate e : list) max = Math.max(max, e.aimPointRobot.minus(mean).norm());
-        return max;
     }
 
     /** Sets the origin so the given odometry pose maps to the given field pose. */
@@ -316,6 +368,9 @@ public class FieldAim {
     public double getX() { return x; }
     public double getY() { return y; }
     public double getHeadingDeg() { return Math.toDegrees(heading); }
+    /** Limelight correction of the aim point (field in). */
+    public double getOffsetX() { return offsetX; }
+    public double getOffsetY() { return offsetY; }
     /** What the last Limelight picture did, for telemetry. */
     public String getLastNote() { return lastNote; }
     public int getAccepted() { return accepted; }

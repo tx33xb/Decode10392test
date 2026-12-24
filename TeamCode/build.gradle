@@ -24,8 +24,13 @@ android {
         }
         jniLibs.useLegacyPackaging true
     }
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {
     implementation project(':FtcRobotController')
+    // Desktop simulations of the aiming code (./gradlew :TeamCode:testDebugUnitTest); not on the robot.
+    testImplementation 'junit:junit:4.13.2'
 }
